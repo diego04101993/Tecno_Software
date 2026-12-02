@@ -1,12 +1,14 @@
 """Recover the committed Edge configuration while ingress is closed."""
 
 import copy
+import json
 import re
 import sys
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, monotonic_ns, sleep
 
-from release_state import ROLES, Stop, decode, digest, edge_config_revision, require, validate_hash, validate_release
+from gates import legacy_blue_failure_detail
+from release_state import ROLES, Stop, decode, digest, edge_config_revision, now, require, validate_hash, validate_release
 from routectl import ADMIN_ADDRESS, BLUE_PAIR, RouteConfig
 
 
@@ -55,6 +57,8 @@ class ColdStart:
         self.controller = controller
         self.edge = controller.edge
         self.store = controller.store
+        self._blue_sequence = 0
+        self._last_blue_success = None
 
     def _config(self, config):
         result = RouteConfig(config, self.edge.hosts)
@@ -234,26 +238,53 @@ class ColdStart:
             self.edge.close_ingress()
         return {"ingress_ready": False}
 
+    @staticmethod
+    def _write_blue_notice(message):
+        # Both the diagnostic and the existing one-line alarm use the journal.
+        # A closed or broken stderr must not terminate the supervisor after a rejection.
+        try:
+            print(message, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
     def monitor_legacy_blue(self):
         """Close an admitted legacy pair if Docker restarts it on the same boot."""
         with self.controller._locked():
             if not self.edge.ingress_open():
                 return
+            generation = None
+            stage = "load_state"
             try:
                 state = self.store.load()
                 if state["routing"]["active"] != BLUE_PAIR:
                     return
+                generation = state["routing"]["generation"]
+                stage = "ready"
                 legacy = state["legacy_blue"]
                 self.controller.probe.verify_legacy_runtime_running(state["slots"]["BLUE"]["ready"],
                                                                     legacy["runtime_epochs"]["api"])
-            except Stop as exc:
+            except (Stop, OSError, KeyError) as exc:
                 self.edge.close_ingress()
-                if str(exc) == "SLOT_READ_ONLY_INSPECTION_FAILED":
-                    raise Stop("STOP_REATTEST_REQUIRED") from None
+                self._blue_sequence += 1
+                code = str(exc) if isinstance(exc, Stop) else "LEGACY_BLUE_MONITOR_FAILED"
+                reattest = code == "SLOT_READ_ONLY_INSPECTION_FAILED"
+                if reattest:
+                    code = "STOP_REATTEST_REQUIRED"
+                try:
+                    detail = legacy_blue_failure_detail(exc, stage)
+                    event = {"event": "legacy_blue_monitor_closed", "slot": "BLUE", "generation": generation,
+                             "sequence": self._blue_sequence, "last_success": self._last_blue_success,
+                             "utc": now(), "monotonic_ns": monotonic_ns(), "code": code, **detail}
+                    self._write_blue_notice(json.dumps(event, allow_nan=False))
+                except Exception:
+                    # Best effort, after closing. A journal failure must not replace the guard error.
+                    pass
+                if reattest:
+                    raise Stop(code) from None
                 raise
-            except (OSError, KeyError):
-                self.edge.close_ingress()
-                raise
+            self._blue_sequence += 1
+            self._last_blue_success = {"sequence": self._blue_sequence, "generation": generation,
+                                       "utc": now(), "monotonic_ns": monotonic_ns()}
 
     def supervise(self):
         """Run on the host across Edge process boots, never admitting an uncertain generation."""
@@ -279,9 +310,9 @@ class ColdStart:
                     self.monitor_legacy_blue()
                 except Stop as exc:
                     if str(exc) != "ROUTECTL_WRITER_LOCKED":
-                        print(f"INGRESS_READY=NO {exc}", file=sys.stderr, flush=True)
+                        self._write_blue_notice(f"INGRESS_READY=NO {exc}")
                 except (OSError, KeyError):
-                    print("INGRESS_READY=NO LEGACY_BLUE_MONITOR_FAILED", file=sys.stderr, flush=True)
+                    self._write_blue_notice("INGRESS_READY=NO LEGACY_BLUE_MONITOR_FAILED")
             sleep(1)
 
     def _supervise_boot(self, boot):

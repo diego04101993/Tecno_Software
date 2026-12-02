@@ -62,6 +62,83 @@ def hex_digest(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
+_MISSING = object()
+_DOCKER_STARTED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z")
+_DOCKER_STATES = ("created", "running", "paused", "restarting", "removing", "exited", "dead")
+
+
+def _blue_guard_value(field, value):
+    """Only Docker guard scalars may reach the journal, even for malformed input."""
+    if value is _MISSING:
+        return {"missing": True}
+    if value is dict or value is list:
+        return {"type": "object" if value is dict else "array"}
+    if value is None or type(value) in (bool, int):
+        return value
+    if field == "Id" and isinstance(value, tuple):
+        return [_blue_guard_value(field, item) for item in value]
+    if isinstance(value, str):
+        if field == "Id" and hex_digest(value):
+            return value
+        if field == "Image" and re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+            return value
+        if field == "boot_id" and identifier(value):
+            return value
+        if field == "State.StartedAt" and _DOCKER_STARTED_AT.fullmatch(value):
+            return value
+        if field == "State.Health.Status" and value in ("none", "starting", "healthy", "unhealthy"):
+            return value
+        if field == "State.Status" and value in _DOCKER_STATES:
+            return value
+    return {"invalid_type_or_value": type(value).__name__}
+
+
+def legacy_blue_failure_detail(exc, stage):
+    """Format the captured operands only after the caller has closed ingress."""
+    detail = getattr(exc, "blue_guard", None)
+    if detail is None:
+        return {"stage": stage, "role": None, "field": None, "expected": None, "observed": None,
+                "error_class": type(exc.__cause__ or exc).__name__}
+    field, expected, observed = detail["field"], detail["expected"], detail["observed"]
+    safe_observed = _blue_guard_value(field, observed)
+    error_class = detail["error_class"]
+    if error_class is None:
+        if type(observed) is not type(expected):
+            error_class = "TypeError"
+        elif isinstance(safe_observed, dict):
+            error_class = "ValueError"
+    return {**detail, "expected": _blue_guard_value(field, expected),
+            "observed": safe_observed, "error_class": error_class}
+
+
+class _BlueRuntimeCheck:
+    """Attach only the failed comparison to the original stop code."""
+
+    def __init__(self):
+        self.stage = "ready"
+        self.role = None
+
+    def failure(self, field, expected, observed, code="LEGACY_BLUE_DRIFT", error_class=None):
+        exc = GateError(code)
+        role = self.role if self.role in ("api", "frontend") else None
+        exc.blue_guard = {"stage": self.stage, "role": role, "field": field,
+                          "expected": expected, "observed": observed, "error_class": error_class}
+        return exc
+
+    def read(self, obj, key, field, expected=None):
+        try:
+            return obj[key]
+        except KeyError:
+            raise self.failure(field, expected, _MISSING, error_class="KeyError") from None
+        except (IndexError, TypeError) as exc:
+            raise self.failure(field, expected, obj, error_class=type(exc).__name__) from None
+
+    def compare(self, field, expected, observed, code="LEGACY_BLUE_DRIFT"):
+        matches = observed is expected if type(expected) is bool else observed == expected
+        if not matches:
+            raise self.failure(field, expected, observed, code)
+
+
 def scope_name(role, slot):
     require(role in ("api", "frontend") and slot in ("BLUE", "GREEN"), "INVALID_SLOT")
     return f"{'backend' if role == 'api' else 'frontend'}-{slot.lower()}"
@@ -683,26 +760,64 @@ class DockerProbe:
 
     def verify_legacy_runtime_running(self, ready, epoch):
         """Check the admitted BLUE processes without touching their containers."""
-        expected = {entry["identity"]["container_id"]: entry["identity"] for entry in ready.values()}
-        require(len(expected) == 2 and all(hex_digest(container) for container in expected), "LEGACY_BLUE_DRIFT")
+        check = _BlueRuntimeCheck()
+        roles = {entry["identity"]["container_id"]: role for role, entry in ready.items()}
+        check.compare("container_count", 2, len(roles))
+        for container, role in roles.items():
+            if not hex_digest(container):
+                check.role = role
+                raise check.failure("Id", None, container, error_class="InvalidContainerID")
         try:
-            require(self.legacy_engine_boot_id() == epoch["boot_id"], "STOP_REATTEST_REQUIRED")
-            current = self._json("container", "inspect", *expected)
-            require(len(current) == len(expected) and {item["Id"] for item in current} == set(expected),
-                    "LEGACY_BLUE_DRIFT")
+            check.stage = "host_boot"
+            boot_id = self.legacy_engine_boot_id()
+            check.compare("boot_id", epoch["boot_id"], boot_id, "STOP_REATTEST_REQUIRED")
+            check.stage = "docker_inspect"
+            current = self._json("container", "inspect", *roles)
+            if not isinstance(current, list):
+                raise check.failure(None, list, current, error_class="TypeError")
+            check.compare("container_count", len(roles), len(current))
+            ids = tuple(check.read(item, "Id", "Id", tuple(roles)) for item in current)
+            if any(not hex_digest(value) for value in ids):
+                raise check.failure("Id", tuple(roles), ids, error_class="InvalidContainerID")
+            if set(ids) != set(roles):
+                missing = roles.keys() - set(ids)
+                if len(missing) == 1:
+                    check.role = roles[next(iter(missing))]
+                raise check.failure("Id", tuple(roles), ids)
+            check.stage = "container_state"
             for item in current:
-                state = item["State"]
-                pinned = expected[item["Id"]]
-                require(item["Image"] == pinned["image_id"], "LEGACY_BLUE_DRIFT")
-                require((state["Pid"], state["StartedAt"], item["RestartCount"])
-                        == (pinned["pid"], pinned["started_at"], pinned["restart_count"]),
-                        "STOP_REATTEST_REQUIRED")
-                require(state["Running"] is True and state["Status"] == "running"
-                        and state["OOMKilled"] is False and state.get("Paused") is False
-                        and state.get("Restarting") is False and state.get("Dead") is False
-                        and state["Health"]["Status"] == "healthy", "LEGACY_BLUE_DRIFT")
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-            raise GateError("LEGACY_BLUE_DRIFT") from None
+                check.role = roles[item["Id"]]
+                pinned = ready[check.role]["identity"]
+                state = check.read(item, "State", "State", dict)
+                image = check.read(item, "Image", "Image", pinned["image_id"])
+                check.compare("Image", pinned["image_id"], image)
+                # Read the entire epoch before comparing, preserving the original
+                # precedence of malformed evidence over a changed process.
+                process = []
+                for obj, key, field, expected in ((state, "Pid", "State.Pid", pinned["pid"]),
+                                                  (state, "StartedAt", "State.StartedAt", pinned["started_at"]),
+                                                  (item, "RestartCount", "RestartCount", pinned["restart_count"])):
+                    process.append((field, expected, check.read(obj, key, field, expected)))
+                for field, expected, observed in process:
+                    check.compare(field, expected, observed, "STOP_REATTEST_REQUIRED")
+                for key, expected in (("Running", True), ("Status", "running"), ("OOMKilled", False),
+                                      ("Paused", False), ("Restarting", False), ("Dead", False)):
+                    field = "State." + key
+                    check.compare(field, expected, check.read(state, key, field, expected))
+                health = check.read(state, "Health", "State.Health", dict)
+                field = "State.Health.Status"
+                check.compare(field, "healthy", check.read(health, "Status", field, "healthy"))
+        except (Stop, OSError) as exc:
+            if not hasattr(exc, "blue_guard"):
+                cause = exc.__context__ if str(exc) == "SLOT_READ_ONLY_INSPECTION_FAILED" else None
+                field = "boot_id" if check.stage == "host_boot" else None
+                exc.blue_guard = {"stage": check.stage, "role": check.role, "field": field,
+                                  "expected": epoch.get("boot_id") if field else None,
+                                  "observed": None,
+                                  "error_class": type(cause or exc).__name__}
+            raise
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise check.failure(None, None, None, error_class=type(exc).__name__) from None
 
     def verify_handoff_sources(self, state, topology):
         """Tie the compact Docker snapshot to the approved live files and BLUE epoch."""
