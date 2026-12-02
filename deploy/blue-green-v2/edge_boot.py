@@ -52,6 +52,8 @@ def preview_config(config):
     return result
 
 
+from generation_interlock import generation_allowed
+
 class ColdStart:
     def __init__(self, controller):
         self.controller = controller
@@ -81,6 +83,10 @@ class ColdStart:
         return new_etag
 
     def preview(self, config):
+        with generation_allowed(self.controller):
+            return self._authorized_preview(config)
+
+    def _authorized_preview(self, config):
         baseline = self._baseline(config)
         with self.controller._locked():
             require(self.store.load(allow_missing=True) is None, "ALREADY_INITIALIZED")
@@ -93,6 +99,10 @@ class ColdStart:
             return {"ingress_ready": False, "preview": "BLUE", "baseline_hash": baseline.hash}
 
     def initialize(self, config, release, receipts_by_role, baseline_hash):
+        with generation_allowed(self.controller):
+            return self._authorized_initialize(config, release, receipts_by_role, baseline_hash)
+
+    def _authorized_initialize(self, config, release, receipts_by_role, baseline_hash):
         baseline = self._baseline(config)
         validate_release(release)
         validate_hash(baseline_hash)
@@ -156,6 +166,11 @@ class ColdStart:
             require((older_route or older_config) and self.store.load_config(saved.hash) == saved.config,
                     "STOP_AMBIGUOUS")
             return "RESTORED_COMMITTED"
+        require(pending.get("event", {}).get("type") not in ("EDGE_TOPOLOGY_ADOPT", "EDGE_TOPOLOGY_RESTORE"), "STOP_AMBIGUOUS")
+        with generation_allowed(self.controller):
+            return self._permitted_pending(state, saved, committed, pending)
+
+    def _permitted_pending(self, state, saved, committed, pending):
         if "event" in pending:
             return self._reconcile_edge_config_journal(state, saved)
         intent = pending["intent"]
@@ -176,6 +191,8 @@ class ColdStart:
         return "COMMIT"
 
     def _reconcile_edge_config_journal(self, state, saved):
+        from release_state import TOPOLOGY_EVENTS
+        require(state["pending"]["event"]["type"] not in TOPOLOGY_EVENTS, "STOP_AMBIGUOUS")
         previous, candidate = self.controller._sealed_edge_config_event(state)
         require(saved is not None, "STOP_AMBIGUOUS")
         effective, etag = self.edge.raw_effective()
@@ -202,6 +219,8 @@ class ColdStart:
                 require(self.edge.boot_token() == expected_boot, "EDGE_BOOT_CHANGED")
             self.edge.close_ingress()
             state = self.store.load()
+            from topology_event import verify_native_endpoint
+            verify_native_endpoint(self.edge, state)
             committed = self._committed(state)
             saved = self._read_autosave()
             legacy = state.get("legacy_blue")

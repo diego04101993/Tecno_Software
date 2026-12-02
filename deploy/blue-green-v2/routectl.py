@@ -12,6 +12,7 @@ import stat
 from pathlib import Path
 from time import monotonic_ns
 
+from generation_interlock import guarded
 from gates import legacy_blue_endpoint, utc, verify_legacy_blue_manifest
 from legacy_frontend_blue import READY_ADOPTION
 
@@ -355,6 +356,8 @@ class CaddyEdge:
 class Controller:
     """Commit only verified changes to routing or Edge configuration."""
 
+    authority_kind = 'legacy'
+
     def __init__(self, store, edge, probe, ready_gate, player_gate):
         self.store = store
         self.edge = edge
@@ -368,7 +371,12 @@ class Controller:
             yield
 
     def _current(self, state):
-        require(state["pending"] is None, "RECONCILE_PENDING_INTENT")
+        from topology_event import verify_native_endpoint
+        verify_native_endpoint(self.edge, state)
+        from release_state import TOPOLOGY_EVENTS
+        pending = state["pending"]
+        require(not pending or pending.get("event", {}).get("type") not in TOPOLOGY_EVENTS, "STOP_AMBIGUOUS")
+        require(pending is None, "RECONCILE_PENDING_INTENT")
         effective, etag = self.edge.effective()
         persisted = self.edge.persisted()
         require(effective.hash == persisted.hash == state["routing"]["config_hash"]
@@ -501,6 +509,7 @@ class Controller:
                     if previous[role] != slot:
                         self._assert_ready(state, role, slot)
 
+    @guarded
     def initialize(self, release, receipts_by_role, baseline_hash=None):
         validate_release(release)
         validate_hash(baseline_hash)
@@ -602,7 +611,11 @@ class Controller:
     def _status_state(self):
         require_private(self.store.directory, directory=True)
         state = self.store.load()
+        from topology_event import verify_native_endpoint
+        verify_native_endpoint(self.edge, state)
         if state["pending"] is not None:
+            from release_state import TOPOLOGY_EVENTS
+            require(pending_event_type(state) not in TOPOLOGY_EVENTS, "STOP_AMBIGUOUS")
             raise StatusTransition("PENDING_INTENT", pending=pending_event_type(state))
         edge_identity, admission = self.edge.status_identity()
         if edge_identity is not None and admission is None:
@@ -651,6 +664,7 @@ class Controller:
                 "EDGE_CONFIG_HASH": route["config_hash"], "AUTOSAVE_HASH": route["config_hash"],
                 "PENDING_EVENT_TYPE": None}
 
+    @guarded
     def prepare(self, slot, release):
         require(slot in SLOTS, "UNKNOWN_SLOT")
         validate_release(release)
@@ -667,6 +681,7 @@ class Controller:
             self.store.save(state)
             return state
 
+    @guarded
     def invalidate(self, slot):
         """Record failed QA for a candidate without changing any live route."""
         require(slot in SLOTS, "UNKNOWN_SLOT")
@@ -683,6 +698,7 @@ class Controller:
             self.store.save(state)
             return state
 
+    @guarded
     def start(self, slot):
         require(slot in SLOTS, "UNKNOWN_SLOT")
         with self._locked():
@@ -694,6 +710,7 @@ class Controller:
             self.store.save(state)
             return state
 
+    @guarded
     def register_ready(self, role, slot, receipt):
         require(slot in SLOTS and role in ROLES, "UNKNOWN_SLOT_OR_ROLE")
         with self._locked():
@@ -710,6 +727,7 @@ class Controller:
             self.store.save(state)
             return state
 
+    @guarded
     def switch_api(self, slot, baseline_receipt, clock_receipt=None, *, expected_edge_config_revision=None):
         require(slot in SLOTS, "UNKNOWN_SLOT")
         with self._locked():
@@ -746,6 +764,7 @@ class Controller:
             return self._switch(state, effective, etag, "API", {**active, "api": slot},
                                 baseline_hash=baseline_hash)
 
+    @guarded
     def switch_frontend(self, slot, receipt):
         require(slot in SLOTS, "UNKNOWN_SLOT")
         with self._locked():
@@ -774,6 +793,7 @@ class Controller:
             return self._switch(state, effective, etag, "FRONTEND", {**active, "frontend": slot},
                                 player_gate_hash=digest(receipt))
 
+    @guarded
     def rollback(self):
         with self._locked():
             state = self.store.load()
@@ -784,6 +804,7 @@ class Controller:
         require(state["rollback"] is not None, "NO_ROLLBACK_TARGET")
         return self._switch(state, effective, etag, "ROLLBACK", state["rollback"])
 
+    @guarded
     def retire(self, slot):
         require(slot in SLOTS, "UNKNOWN_SLOT")
         with self._locked():
@@ -803,9 +824,11 @@ class Controller:
             self.store.save(state)
             return state
 
+    @guarded
     def config_update(self):
         return self._change_edge_config(EDGE_CONFIG_UPDATE)
 
+    @guarded
     def config_rollback(self):
         return self._change_edge_config(EDGE_CONFIG_ROLLBACK)
 
@@ -892,6 +915,8 @@ class Controller:
         self.store.save(state)
 
     def _reconcile_edge_config(self, state, *, must_commit=False):
+        from release_state import TOPOLOGY_EVENTS
+        require(state["pending"]["event"]["type"] not in TOPOLOGY_EVENTS, "STOP_AMBIGUOUS")
         previous, candidate = self._sealed_edge_config_event(state)
         effective, etag = self.edge.effective()
         persisted = self.edge.persisted()
@@ -975,6 +1000,12 @@ class Controller:
         self.store.save(state)
 
     def reconcile(self):
+        pending = self.store.load()["pending"]
+        require((pending or {}).get("event", {}).get("type") not in ("EDGE_TOPOLOGY_ADOPT", "EDGE_TOPOLOGY_RESTORE"), "STOP_AMBIGUOUS")
+        return self._permitted_reconcile()
+
+    @guarded
+    def _permitted_reconcile(self):
         with self._locked():
             return self._reconcile(self.store.load())
 

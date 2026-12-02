@@ -19,6 +19,10 @@ EDGE_ETAG = re.compile(r'"/config/ [0-9a-f]{16}"')
 EDGE_CONFIG_UPDATE = "EDGE_CONFIG_UPDATE"
 EDGE_CONFIG_ROLLBACK = "EDGE_CONFIG_ROLLBACK"
 EDGE_CONFIG_EVENTS = (EDGE_CONFIG_UPDATE, EDGE_CONFIG_ROLLBACK)
+TOPOLOGY_ADOPT = "EDGE_TOPOLOGY_ADOPT"
+TOPOLOGY_RESTORE = "EDGE_TOPOLOGY_RESTORE"
+TOPOLOGY_EVENTS = (TOPOLOGY_ADOPT, TOPOLOGY_RESTORE)
+CONFIG_ADOPTIONS = (EDGE_CONFIG_UPDATE, TOPOLOGY_ADOPT)
 EVENT_STAGES = ("PREPARED", "DISPATCHED", "REJECTED")
 ROUTING_RESULTS = ("COMMITTED", "ROLLED_BACK", "COMMITTED_FAILED")
 CONFIG_RESULTS = ("COMMITTED", "ROLLED_BACK")
@@ -164,7 +168,7 @@ def next_routing_generation(state):
 
 def next_edge_config_revision(state):
     return 1 + sum("event" in record and record["result"] == "COMMITTED"
-                   and record["event"]["type"] == EDGE_CONFIG_UPDATE for record in state["history"])
+                   and record["event"]["type"] in CONFIG_ADOPTIONS for record in state["history"])
 
 
 def edge_config_rollback_target(state):
@@ -199,9 +203,16 @@ def verify_edge_config_event(event):
         "previous_hash", "next_hash", "previous_autosave_hash", "next_autosave_hash", "expected_etag",
         "payload_sha256", "timestamp", "previous_record_hash", "edge_boot_id", "event_hash",
     }
-    require(type(event) is dict and set(event) == required, "INVALID_EDGE_CONFIG_EVENT")
-    require(event["type"] in EDGE_CONFIG_EVENTS and event["reason"] == "TELEMETRY",
-            "INVALID_EDGE_CONFIG_EVENT_TYPE")
+    require(type(event) is dict, "INVALID_EDGE_CONFIG_EVENT")
+    if event.get("type") in TOPOLOGY_EVENTS:
+        from topology_event import verify_plan
+        require(set(event) == required | {"plan", "plan_sha256"} and event["reason"] == "INSTALL_TOPOLOGY",
+                "INVALID_TOPOLOGY_EVENT")
+        verify_plan(event)
+    else:
+        require(set(event) == required, "INVALID_EDGE_CONFIG_EVENT")
+        require(event["type"] in EDGE_CONFIG_EVENTS and event["reason"] == "TELEMETRY",
+                "INVALID_EDGE_CONFIG_EVENT_TYPE")
     require(all(type(event[key]) is int and event[key] >= 0
                 for key in ("previous_revision", "new_revision", "routing_generation")),
             "INVALID_EDGE_CONFIG_REVISION")
@@ -234,12 +245,17 @@ def _validate_config_position(event, *, generation, active, revision, updates, p
             "EDGE_CONFIG_EVENT_ROUTING_MISMATCH")
     require(event["previous_record_hash"] == previous_record_hash, "HISTORY_RECORD_HASH_MISMATCH")
     require(event["previous_revision"] == revision, "EDGE_CONFIG_EVENT_REVISION_MISMATCH")
-    if event["type"] == EDGE_CONFIG_UPDATE:
+    if event["type"] in CONFIG_ADOPTIONS:
         require(event["new_revision"] == len(updates) + 1, "EDGE_CONFIG_EVENT_REVISION_MISMATCH")
     else:
         origin = updates.get(revision)
         require(origin is not None and event["new_revision"] == origin["previous_revision"],
                 "EDGE_CONFIG_ROLLBACK_TARGET_MISMATCH")
+        if event["type"] == TOPOLOGY_RESTORE:
+            require(origin["type"] == TOPOLOGY_ADOPT and event["plan_sha256"] == origin["plan_sha256"],
+                    "TOPOLOGY_RESTORE_TARGET_MISMATCH")
+        else:
+            require(origin["type"] == EDGE_CONFIG_UPDATE, "EDGE_CONFIG_ROLLBACK_TARGET_MISMATCH")
         if event["routing_generation"] == origin["routing_generation"]:
             require(event["previous_hash"] == origin["next_hash"] and event["next_hash"] == origin["previous_hash"],
                     "EDGE_CONFIG_ROLLBACK_HASH_MISMATCH")
@@ -355,11 +371,26 @@ def _validate_history(state):
     updates = {}
     for record in history:
         require(isinstance(record, dict) and set(record) in ({"intent", "result", "recorded_at"},
-                                                             {"event", "result", "recorded_at"}),
+                                                             {"event", "result", "recorded_at"},
+                                                             {"event", "result", "recorded_at", "observation"},
+                                                             {"event","result","recorded_at","observation","abort_opening","abort_stage"}),
                 "INVALID_HISTORY_ENTRY")
         if "event" in record:
             require(record["result"] in CONFIG_RESULTS, "INVALID_HISTORY_ENTRY")
             event = record["event"]
+            if event.get("type") in TOPOLOGY_EVENTS:
+                from topology_event import verify_observation
+                if record["result"] == "ROLLED_BACK":
+                    from topology_event import verify_abort_opening
+                    require(event["type"] == TOPOLOGY_ADOPT and "abort_opening" in record, "STOP_AMBIGUOUS")
+                    verify_abort_opening(event["plan"], record["abort_opening"], record["abort_stage"])
+                    verify_observation(event["plan"], record["observation"], False)
+                else:
+                    require(record["result"] == "COMMITTED" and "observation" in record
+                            and "abort_opening" not in record, "STOP_AMBIGUOUS")
+                    verify_observation(event["plan"], record["observation"], event["type"] == TOPOLOGY_ADOPT)
+            else:
+                require("observation" not in record, "INVALID_HISTORY_ENTRY")
             _validate_config_position(event, generation=last_committed, active=last_routes,
                                       revision=revision, updates=updates, previous_record_hash=previous_record_hash)
             _validate_timestamp(record["recorded_at"])
@@ -379,7 +410,7 @@ def _validate_history(state):
             last_hash = event["next_hash"]
             if "event" in record:
                 revision = event["new_revision"]
-                if event["type"] == EDGE_CONFIG_UPDATE:
+                if event["type"] in CONFIG_ADOPTIONS:
                     updates[revision] = event
             else:
                 last_committed = event["generation"]

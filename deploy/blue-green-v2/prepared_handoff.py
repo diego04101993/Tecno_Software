@@ -128,6 +128,11 @@ class PreparedHandoff:
         return plan, state_bytes
 
     def execute(self, prepared, *, expected_sha256, move, mark=_ignore_event, ensure_budget=None):
+        from generation_interlock import generation_allowed
+        with generation_allowed(self.controller):
+            return self._authorized_execute(prepared, expected_sha256=expected_sha256, move=move, mark=mark, ensure_budget=ensure_budget)
+
+    def _authorized_execute(self, prepared, *, expected_sha256, move, mark=_ignore_event, ensure_budget=None):
         mark("T_FINAL_REVALIDATION_BEGIN")
         # Keep both existing writer locks until ingress has been verified and
         # opened. The transfer callback runs only after every stale-state check.
