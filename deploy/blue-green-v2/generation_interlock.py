@@ -76,7 +76,7 @@ def generation_allowed(controller):
         check(state['mode'] == 'ARMED' and controller.authority_kind == state['writer'])
         live = command('status')
         check(str(UUID(live['incarnation'])) == state['incarnation'])
-        check(live['phase'] == 'open')
+        check(live['phase'] == 'open' and 'first_install_blue' not in live)
         yield
 
 

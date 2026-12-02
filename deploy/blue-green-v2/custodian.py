@@ -8,6 +8,52 @@ from uuid import uuid4, UUID
 from generation_interlock import ROOT, canonical, check, lock, read_state, sha
 
 
+def authorize_first_blue_boot(mono, authority, plan, plan_pin, observe):
+    """Open admission only for the first private BLUE dispatcher, without arming any writer."""
+    from fenced_controller import command
+    from release_state import TOPOLOGY_ADOPT, TOPOLOGY_EVENTS, digest, read_private
+    from routectl import BLUE_PAIR
+    from topology_event import derive_authority, verify_blue, verify_observation, verify_plan
+
+    with lock(exclusive=True), mono.store.lock(), mono.edge.lock(), authority.edge.lock():
+        custody = read_state()
+        check(custody['mode'] == 'HOLD' and custody['parent'] is None
+              and custody['inventory'] is None and custody['capture_closed'] is False)
+        check(mono.store.directory == authority.store.directory and digest(plan) == plan_pin)
+        state = mono.store.load()
+        check(digest(state) == plan['anchor'] and state['pending'] is None
+              and not any(row.get('event', {}).get('type') in TOPOLOGY_EVENTS for row in state['history']))
+        old, _ = mono._current(state)
+        private, tag = authority.edge.effective()
+        verify_plan(dict(type=TOPOLOGY_ADOPT, plan=plan, plan_sha256=plan_pin, active=old.active,
+                         routing_generation=old.generation, previous_hash=old.hash, next_hash=private.hash))
+        verify_observation(plan, observe(), False)
+        check(old.active == private.active == BLUE_PAIR and old.generation == private.generation
+              and private.hash == authority.edge.persisted().hash
+              and digest(derive_authority(old.config, plan['listener_ip'])) == private.hash)
+        for label, ctl, view in (('mono', mono, old), ('authority', authority, private)):
+            marker = ctl.edge.ingress_marker.with_name('topology-container-id')
+            check(read_private(marker) == (plan[label] + '\n').encode())
+            check(read_private(ctl.edge.ingress_marker) == (view.hash + '\n').encode())
+            verify_blue(ctl, state, view)
+        broker = command('status')
+        instance = str(UUID(broker['incarnation']))
+        check(instance == broker['incarnation'] and broker['phase'] == 'closed' and broker['seal'] is None
+              and broker['issued'] == broker['waiting'] == 0)
+        permit = dict(incarnation=instance, generation=old.generation, seal=private.hash, plan_sha256=plan_pin)
+        # Persist before opening. A replacement process can never reuse the old incarnation.
+        previous = custody.get('first_blue_boot')
+        check(previous is None or previous == permit)
+        again, etag = authority.edge.effective()
+        check(again.hash == private.hash and etag == tag)
+        if previous is None:
+            put(dict(custody, first_blue_boot=permit))
+        opened = command('initialize-blue', **permit)
+        check(opened['incarnation'] == instance and opened['seal'] == private.hash
+              and opened['phase'] == 'open' and opened.get('first_install_blue') is True)
+        return opened
+
+
 def put(value):
     fd, name = tempfile.mkstemp(dir=ROOT)
     try:

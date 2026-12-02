@@ -19,7 +19,12 @@ export async function startFence({root, leaseMs=30000, freezeMs=5000, max=4096})
     const incarnation = randomUUID();
     let phase = 'closed', seal = null, owner = null, drain = null, timer = null;
     const issued = new Map(), waiting = new Map(), consumed = new Map(), servers = [];
-    function state() { return {incarnation, phase, seal, issued:issued.size, waiting:waiting.size}; }
+    let firstInstallBlue = false;
+    function state() {
+        const status = {incarnation, phase, seal, issued:issued.size, waiting:waiting.size};
+        if (firstInstallBlue) status.first_install_blue = true;
+        return status;
+    }
     function failClosed() {
         phase = 'blocked';
         for (const res of waiting.values()) answer(res, 503);
@@ -69,7 +74,7 @@ export async function startFence({root, leaseMs=30000, freezeMs=5000, max=4096})
         if (!data || Array.isArray(data) || typeof data !== 'object') return answer(res, 400);
         if (req.url === '/status') return answer(res, 200, state());
         if (typeof data.seal !== 'string' || !hash.test(data.seal)) return answer(res, 409);
-        if (req.url === '/initialize' && phase === 'closed') {
+        if ((req.url === '/initialize' || req.url === '/initialize-blue') && phase === 'closed') {
             // Custody is on a private independent RO filesystem. No implicit bootstrap.
             const file = '/var/lib/bgv2-generation-interlock/custody.json';
             const st = await fs.lstat(file);
@@ -79,13 +84,24 @@ export async function startFence({root, leaseMs=30000, freezeMs=5000, max=4096})
             // Python writes canonical keys in sorted order. The digest covers those exact contents.
             const actual = createHash('sha256').update(JSON.stringify(receipt.state)).digest('hex');
             const permit = receipt.state;
-            if (receipt.sha256 !== actual || permit.version !== 1 || permit.mode !== 'ARMED'
-                || permit.writer !== 'split' || permit.seal !== data.seal || permit.incarnation !== incarnation)
+            if (receipt.sha256 !== actual || permit.version !== 1 || phase !== 'closed')
                 return answer(res, 409);
+            if (req.url === '/initialize-blue') {
+                const grant = permit.first_blue_boot;
+                if (permit.mode !== 'HOLD' || permit.capture_closed !== false || permit.inventory !== null
+                    || permit.parent !== null || !grant || grant.incarnation !== incarnation
+                    || data.incarnation !== incarnation || grant.seal !== data.seal
+                    || !Number.isSafeInteger(data.generation) || data.generation < 0
+                    || grant.generation !== data.generation || !hash.test(data.plan_sha256)
+                    || grant.plan_sha256 !== data.plan_sha256) return answer(res, 409);
+                firstInstallBlue = true;
+            } else if (permit.mode !== 'ARMED' || permit.writer !== 'split'
+                       || permit.seal !== data.seal || permit.incarnation !== incarnation) return answer(res, 409);
             seal = data.seal; phase = 'open';
             return answer(res, 200, state());
         }
         if (typeof data.owner !== 'string' || !uuid.test(data.owner)) return answer(res, 409);
+        if (firstInstallBlue) return answer(res, 409);
         if (req.url === '/freeze' && phase === 'open' && data.seal === seal) {
             phase = 'draining'; owner = data.owner; drain = res;
             // Ambiguous writer loss never opens dispatch.
