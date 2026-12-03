@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import UUID
 import json
 import ipaddress
+import re
 import http.client
 import socket
 import ssl
@@ -120,6 +121,22 @@ def _overlap(a, b):
     return a == b or a in ('', '0.0.0.0', '::') or b in ('', '0.0.0.0', '::')
 
 
+def _verify_literal_backend(address, pin, owned, rows):
+    require(isinstance(pin, dict) and isinstance(pin.get('name'), str) and pin['name']
+            and isinstance(pin.get('id'), str) and re.fullmatch(r'[0-9a-f]{64}', pin['id']),
+            'INVALID_API_UPSTREAM_NETWORK_PIN')
+    networks = owned['authority']['networks']
+    require(networks.get(pin['name'], {}).get('NetworkID') == pin['id'],
+            'API_UPSTREAM_NETWORK_MISMATCH')
+    # A second assignment on another authority-facing network is also ambiguous.
+    endpoints = [(name, info.get('NetworkID'), row['Id'])
+                 for row in rows if row['running']
+                 for name, info in row['networks'].items()
+                 if name in networks and info.get('IPAddress') == address]
+    require(endpoints == [(pin['name'], pin['id'], owned['backend-blue']['Id'])],
+            'AMBIGUOUS_BLUE_UPSTREAM_backend-blue')
+
+
 class EdgeHandoffAdapter:
     """Host-side callbacks. Both plan pins come from the independent approval record.
 
@@ -175,9 +192,16 @@ class EdgeHandoffAdapter:
             owned[role]=row
         for name in ('authority','backend-blue','frontend-blue'):
             require(_started(owned[name]), 'REQUIRED_SERVICE_DOWN_'+name)
-        # Reproduce the authoritative Docker DNS binding of each BLUE upstream.
         for name, route in [('backend-blue','api'),('frontend-blue','frontend')]:
             alias = self.spec['upstreams'][route].split(':')[0]
+            if route == 'api':
+                try:
+                    ipaddress.IPv4Address(alias)
+                except ipaddress.AddressValueError:
+                    pass  # Resolve Docker names and aliases below.
+                else:
+                    _verify_literal_backend(alias, self.spec.get('api_upstream_network'), owned, rows)
+                    continue
             matches = {row['Id'] for row in rows if row['running']
                        and any(n in owned['authority']['networks'] and
                                alias in set((info.get('Aliases') or [])+(info.get('DNSNames') or [])+[row['Name'].lstrip('/')])
