@@ -15,6 +15,9 @@ def authority_config(original, listener_ip):
     srv['trusted_proxies']={'source':'static','ranges':[listener_ip+'/32']}
     srv['trusted_proxies_strict']=1
     srv['client_ip_headers']=[ORIGIN]
+    for route in srv['routes']:
+        if any('host' in matcher for matcher in route.get('match', [])):
+            route['handle'].insert(0, fields('mtls_client_serial', '{http.request.tls.client.serial}'))
     def changed(node):
         if isinstance(node,list):
             for x in node: changed(x)
